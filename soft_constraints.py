@@ -1,241 +1,287 @@
-def add_soft_constraints(model, x, data):
+# Soft Constraints
+# SC1  Teaching load             – penalise exceeding max_teaching_units 
+# SC2  Proposed schedule         – reward matching the registrar's proposed schedules 
+# SC3  Spread across week        – penalise imbalance in class count between day-pairs
+# SC4  Prof/non-prof balance     – penalise clustering same course_type in one day-pair
+# SC5  Instructor day balance    – penalise instructors with very uneven day loads
+# SC6  Consecutive teaching      – penalise back-to-back slots for an instructor
+# SC7  Idle instructors          – penalise leaving a qualified instructor with no classes
+# SC8  Student idle gaps         – penalise gaps between a block's classes within a day-pair
 
-    # =========================
-    # SOFT CONSTRAINT WEIGHTS
-    # =========================
+# Weights (tune these to adjust priority)
+# Higher weight = stronger preference.  
+# All soft constraints as weighted penalty terms added to the objective.
+# The solver minimises total penalty, so lower = better.
 
-    W_DIST = 4      # Balanced schedule distribution (students)
-    W_CLUSTER = 4   # Avoid subject clustering
-    W_GAPS = 4      # Minimized idle gaps
-    W_ROOM = 5      # Efficient room utilization
-    W_LOAD = 3      # Balanced academic load (students)
-    W_TEACH = 4     # Balanced teaching load (instructors)
-    W_PREF = 2      # Recommended time slots
+from ortools.sat.python import cp_model
 
-    # =========================
-    # SOFT CONSTRAINT 1:
-    # Balanced schedule distribution (GE vs PROF across week)
-    # =========================
+# ── Weights ──────────────────────────────────────────────────────────────────
+W_OVERLOAD          = 200  # SC1 
+W_PROPOSED_MATCH    = 10   # SC2 
+W_SPREAD            = 20   # SC3 
+W_BALANCE           = 10   # SC4 
+W_INSTR_BALANCE     = 10   # SC5 
+W_CONSECUTIVE       = 10   # SC6 
+W_IDLE              = 30   # SC7 
+W_GAP               = 40   # SC8 
 
-    ge_count = {}
-    prof_count = {}
-    imbalance = {}
 
-    for b in data.all_blocks:
-        for d in data.days:
+def add_soft_constraints(
+    model: cp_model.CpModel,
+    assignments: dict,
+    data: dict,
+) -> cp_model.LinearExprT:
 
-            ge_count[(b, d)] = model.NewIntVar(0, 100, f"ge_{b}_{d}")
-            prof_count[(b, d)] = model.NewIntVar(0, 100, f"prof_{b}_{d}")
-            imbalance[(b, d)] = model.NewIntVar(0, 100, f"imb_{b}_{d}")
+    block_courses       = data["block_courses"]
+    day_slot_pairs      = data["day_slot_pairs"]
+    days                = data["days"]
+    time_slots          = data["time_slots"]
+    course_type         = data["course_type"]
+    course_units        = data["course_units"]
+    course_valid_rooms  = data["course_valid_rooms"]
+    course_instructors  = data["course_instructors"]
+    all_instructors     = data["all_instructors"]
+    max_teaching_units  = data["max_teaching_units"]
+    proposed_schedule   = data["proposed_schedule"]
 
-            model.Add(
-                ge_count[(b, d)] ==
-                sum(
-                    x[(c, (d, t), r, i, b)]
-                    for c in data.courses[b]
-                    for t in data.time_slots
-                    for r in data.course_valid_rooms[c]
-                    for i in data.course_instructors[c]
-                    if data.subject_type[c] == "GE"
+    penalties = []
+
+    # ── Helper: get all assignment vars filtered by field ─────────────────────
+    def vars_where(**kwargs):
+        field_map = {
+            "block": 0, "course": 1, "day": 2,
+            "tslot": 3, "room": 4, "instr": 5
+        }
+        result = []
+        for key, v in assignments.items():
+            if all(key[field_map[k]] == val for k, val in kwargs.items()):
+                result.append(v)
+        return result
+
+    # ── SC1 – Teaching load ─────────────────────────────────────────────────
+    # Penalise each unit an instructor exceeds their max_teaching_units.
+    for instr in all_instructors:
+        limit = max_teaching_units.get(instr, 12)
+        instr_vars  = []
+        instr_coefs = []
+        for key, v in assignments.items():
+            if key[5] == instr:
+                instr_vars.append(v)
+                instr_coefs.append(course_units.get(key[1], 3))
+
+        if not instr_vars:
+            continue
+
+        total_units = cp_model.LinearExpr.weighted_sum(instr_vars, instr_coefs)
+        overload = model.new_int_var(0, 100, f"overload_{instr}")
+        model.add(overload >= total_units - limit)
+        model.add(overload >= 0)
+        penalties.append(W_OVERLOAD * overload)
+
+    # ── SC2 – Proposed schedule match ─────────────────────────────────────────
+    # Reward assignments that match the registrar's proposed (day, tslot).
+    for (course, block), proposed_slots in proposed_schedule.items():
+        if block not in block_courses:
+            continue
+        if course not in block_courses.get(block, []):
+            continue
+        for p_day, p_tslot in proposed_slots:
+            matched = vars_where(block=block, course=course, day=p_day, tslot=p_tslot)
+            if matched:
+                match_var = model.new_bool_var(
+                    f"proposed_match_{block}_{course}_{p_day}_{p_tslot}"
                 )
-            )
+                model.add(sum(matched) >= match_var)
+                penalties.append(-W_PROPOSED_MATCH * match_var)
 
-            model.Add(
-                prof_count[(b, d)] ==
-                sum(
-                    x[(c, (d, t), r, i, b)]
-                    for c in data.courses[b]
-                    for t in data.time_slots
-                    for r in data.course_valid_rooms[c]
-                    for i in data.course_instructors[c]
-                    if data.subject_type[c] == "PROF"
-                )
-            )
+    # ── SC3 – Spread courses evenly across both day-pairs ────────────────────
+    # Penalise the absolute difference in class count between the two day-pairs.
+    if len(days) == 2:
+        d0, d1 = days[0], days[1]
+        for block, courses in block_courses.items():
+            if len(courses) <= 1:
+                continue
+            d0_vars = vars_where(block=block, day=d0)
+            d1_vars = vars_where(block=block, day=d1)
 
-            model.Add(imbalance[(b, d)] >= ge_count[(b, d)] - prof_count[(b, d)])
-            model.Add(imbalance[(b, d)] >= prof_count[(b, d)] - ge_count[(b, d)])
+            count_d0 = model.new_int_var(0, len(courses), f"spread_cnt_{block}_{d0}")
+            count_d1 = model.new_int_var(0, len(courses), f"spread_cnt_{block}_{d1}")
+            model.add(count_d0 == sum(d0_vars) if d0_vars else count_d0 == 0)
+            model.add(count_d1 == sum(d1_vars) if d1_vars else count_d1 == 0)
 
-    # =========================
-    # SOFT CONSTRAINT 2:
-    # Avoid subject clustering (GE-only or PROF-only days)
-    # =========================
+            spread_diff = model.new_int_var(0, len(courses), f"spread_diff_{block}")
+            model.add_abs_equality(spread_diff, count_d0 - count_d1)
+            penalties.append(W_SPREAD * spread_diff)
 
-    clustering_penalty = {}
+    # ── SC4 – Prof / non-prof balance per block per day-pair ──────────────────
+    # Penalise a day-pair that has only professional OR only non-professional subjects when the block has both types.
+    for block, courses in block_courses.items():
+        prof_courses    = [c for c in courses if course_type.get(c) == "prof"]
+        nonprof_courses = [c for c in courses if course_type.get(c) == "non_prof"]
+        if not prof_courses or not nonprof_courses:
+            continue
 
-    for b in data.all_blocks:
-        for d in data.days:
+        for day in days:
+            prof_vars    = vars_where(block=block, day=day)
+            prof_vars    = [v for key, v in assignments.items()
+                           if key[0] == block and key[1] in prof_courses and key[2] == day]
+            nonprof_vars = [v for key, v in assignments.items()
+                           if key[0] == block and key[1] in nonprof_courses and key[2] == day]
 
-            clustering_penalty[(b, d)] = model.NewIntVar(0, 100, f"cluster_{b}_{d}")
+            if not prof_vars or not nonprof_vars:
+                continue
 
-            model.Add(clustering_penalty[(b, d)] >= (5 - ge_count[(b, d)]))
-            model.Add(clustering_penalty[(b, d)] >= (5 - prof_count[(b, d)]))
+            has_prof    = model.new_bool_var(f"has_prof_{block}_{day}")
+            has_nonprof = model.new_bool_var(f"has_nonprof_{block}_{day}")
 
-    # =========================
-    # SOFT CONSTRAINT 3:
-    # Minimized idle gaps (first–last class spread)
-    # =========================
+            model.add(sum(prof_vars) >= 1).only_enforce_if(has_prof)
+            model.add(sum(prof_vars) == 0).only_enforce_if(has_prof.negated())
+            model.add(sum(nonprof_vars) >= 1).only_enforce_if(has_nonprof)
+            model.add(sum(nonprof_vars) == 0).only_enforce_if(has_nonprof.negated())
 
-    slot_index = {t: idx for idx, t in enumerate(data.time_slots)}
+            unbalanced = model.new_bool_var(f"unbalanced_{block}_{day}")
+            model.add(has_prof + has_nonprof <= 1 + unbalanced)
+            model.add(has_prof + has_nonprof >= 2 - unbalanced * 10)
+            penalties.append(W_BALANCE * unbalanced)
 
-    gap_penalty = {}
+    # ── SC5 – Instructor day balance ──────────────────────────────────────────
+    # Penalise large difference in class count between the two day-pairs.
+    if len(days) == 2:
+        d0, d1 = days[0], days[1]
+        for instr in all_instructors:
+            d0_vars = vars_where(instr=instr, day=d0)
+            d1_vars = vars_where(instr=instr, day=d1)
+            if not d0_vars or not d1_vars:
+                continue
 
-    for b in data.all_blocks:
-        for d in data.days:
+            count_d0 = model.new_int_var(0, 20, f"cnt_{instr}_{d0}")
+            count_d1 = model.new_int_var(0, 20, f"cnt_{instr}_{d1}")
+            model.add(count_d0 == sum(d0_vars))
+            model.add(count_d1 == sum(d1_vars))
 
-            first_class = model.NewIntVar(0, len(data.time_slots), f"first_{b}_{d}")
-            last_class = model.NewIntVar(0, len(data.time_slots), f"last_{b}_{d}")
-            gap_penalty[(b, d)] = model.NewIntVar(0, len(data.time_slots), f"gap_{b}_{d}")
+            diff = model.new_int_var(0, 20, f"diff_{instr}")
+            model.add_abs_equality(diff, count_d0 - count_d1)
+            penalties.append(W_INSTR_BALANCE * diff)
 
+    # ── SC6 – Consecutive teaching slots ──────────────────────────────────────
+    # Penalise an instructor teaching both slots in a truly adjacent pair.
+    consecutive_pairs = [(0, 1), (2, 3)]
+    for instr in all_instructors:
+        for day in days:
             slot_vars = []
+            for tslot in time_slots:
+                sv = vars_where(instr=instr, day=day, tslot=tslot)
+                has_class = model.new_bool_var(f"has_{instr}_{day}_{tslot}")
+                if sv:
+                    model.add(sum(sv) >= 1).only_enforce_if(has_class)
+                    model.add(sum(sv) == 0).only_enforce_if(has_class.negated())
+                else:
+                    model.add(has_class == 0)
+                slot_vars.append(has_class)
 
-            for c in data.courses[b]:
-                for t in data.time_slots:
-                    for r in data.course_valid_rooms[c]:
-                        for i in data.course_instructors[c]:
+            for i, j in consecutive_pairs:
+                consec = model.new_bool_var(f"consec_{instr}_{day}_{i}_{j}")
+                model.add(slot_vars[i] + slot_vars[j] >= 2).only_enforce_if(consec)
+                model.add(slot_vars[i] + slot_vars[j] <= 1).only_enforce_if(consec.negated())
+                penalties.append(W_CONSECUTIVE * consec)
 
-                            key = (c, (d, t), r, i, b)
+    # ── SC7 – Idle instructor penalty ─────────────────────────────────────────
+    # Penalise any qualified instructor who ends up with zero assignments.
+    for instr in all_instructors:
+        instr_vars = [v for key, v in assignments.items() if key[5] == instr]
+        if not instr_vars:
+            continue  # not qualified for anything in this dataset
 
-                            if key in x:
-                                v = model.NewIntVar(0, len(data.time_slots), f"v_{c}_{b}_{d}_{t}")
+        is_idle = model.new_bool_var(f"idle_{instr}")
+        model.add(sum(instr_vars) == 0).only_enforce_if(is_idle)
+        model.add(sum(instr_vars) >= 1).only_enforce_if(is_idle.negated())
+        penalties.append(W_IDLE * is_idle)
 
-                                model.Add(v == slot_index[t]).OnlyEnforceIf(x[key])
-                                model.Add(v == 0).OnlyEnforceIf(x[key].Not())
+    # ── SC8 – Minimize idle gaps for students (per block per day-pair) ────────
+    # Penalise gaps between consecutive classes for a block on the same day.
+    # Slot order within a day: 0=7:30, 1=9:30, 2=1:30, 3=3:30
+    time_slot_index = {ts: i for i, ts in enumerate(data["time_slots"])}
 
-                                slot_vars.append(v)
+    for block in data["all_blocks"]:
+        for day in data["days"]:
+            day_vars_by_slot = {}
+            for key, v in assignments.items():
+                if key[0] == block and key[2] == day:
+                    si = time_slot_index.get(key[3], -1)
+                    if si >= 0:
+                        day_vars_by_slot.setdefault(si, []).append(v)
 
-            if slot_vars:
-                model.AddMinEquality(first_class, slot_vars)
-                model.AddMaxEquality(last_class, slot_vars)
+            if len(day_vars_by_slot) < 2:
+                continue
 
-            model.Add(gap_penalty[(b, d)] == last_class - first_class)
+            slot_indices = sorted(day_vars_by_slot.keys())
+            for ii in range(len(slot_indices)):
+                for jj in range(ii + 1, len(slot_indices)):
+                    si, sj = slot_indices[ii], slot_indices[jj]
 
-    # =========================
-    # SOFT CONSTRAINT 4:
-    # Efficient room utilization
-    # =========================
+                    if si <= 1 and sj >= 2:
+                        continue
 
-    room_waste = {}
+                    gap = sj - si - 1
+                    if gap <= 0:
+                        continue
 
-    for b in data.all_blocks:
-        for c in data.courses[b]:
-            for t in data.time_combinations:
-                for r in data.course_valid_rooms[c]:
-                    for i in data.course_instructors[c]:
+                    vars_i = day_vars_by_slot[si]
+                    vars_j = day_vars_by_slot[sj]
 
-                        key = (c, t, r, i, b)
+                    active_i = model.new_bool_var(f"gap_active_{block}_{day}_{si}")
+                    active_j = model.new_bool_var(f"gap_active_{block}_{day}_{sj}")
 
-                        if key in x:
-                            room_waste[key] = model.NewIntVar(
-                                0, data.room_capacity,
-                                f"waste_{c}_{b}_{t}"
-                            )
+                    model.add(sum(vars_i) >= 1).only_enforce_if(active_i)
+                    model.add(sum(vars_i) == 0).only_enforce_if(active_i.negated())
+                    model.add(sum(vars_j) >= 1).only_enforce_if(active_j)
+                    model.add(sum(vars_j) == 0).only_enforce_if(active_j.negated())
 
-                            model.Add(
-                                room_waste[key] ==
-                                (data.room_capacity - data.block_sizes[b]) * x[key]
-                            )
+                    both_active = model.new_bool_var(f"gap_both_{block}_{day}_{si}_{sj}")
+                    model.add_bool_and([active_i, active_j]).only_enforce_if(both_active)
+                    model.add_bool_or([active_i.negated(), active_j.negated()]).only_enforce_if(both_active.negated())
 
-    # =========================
-    # SOFT CONSTRAINT 5:
-    # Balanced academic load (students per day)
-    # =========================
+                    penalties.append(W_GAP * gap * both_active)
 
-    daily_load = {}
-    load_imbalance = {}
+    # ── SC8 – Penalise fragmented days ─────────────────────────────────────────
+    # Penalise this to encourage clustering all classes into one session.
+    for block in data["all_blocks"]:
+        for day in data["days"]:
+            morning_vars = []
+            afternoon_vars = []
+            for key, v in assignments.items():
+                if key[0] == block and key[2] == day:
+                    si = time_slot_index.get(key[3], -1)
+                    if si in (0, 1):
+                        morning_vars.append(v)
+                    elif si in (2, 3):
+                        afternoon_vars.append(v)
 
-    for b in data.all_blocks:
+            if not morning_vars or not afternoon_vars:
+                continue
 
-        for d in data.days:
-            daily_load[(b, d)] = model.NewIntVar(0, 100, f"load_{b}_{d}")
+            # count morning and afternoon classes
+            morning_count   = model.new_int_var(0, 4, f"morn_cnt_{block}_{day}")
+            afternoon_count = model.new_int_var(0, 4, f"aftn_cnt_{block}_{day}")
+            model.add(morning_count   == sum(morning_vars))
+            model.add(afternoon_count == sum(afternoon_vars))
 
-            model.Add(
-                daily_load[(b, d)] ==
-                sum(
-                    x[(c, (d, t), r, i, b)]
-                    for c in data.courses[b]
-                    for t in data.time_slots
-                    for r in data.course_valid_rooms[c]
-                    for i in data.course_instructors[c]
-                )
-            )
+            # fragmented = has exactly 1 morning AND exactly 1 afternoon
+            is_single_morning   = model.new_bool_var(f"single_morn_{block}_{day}")
+            is_single_afternoon = model.new_bool_var(f"single_aftn_{block}_{day}")
 
-        for i in range(len(data.days)):
-            for j in range(i + 1, len(data.days)):
+            model.add(morning_count   == 1).only_enforce_if(is_single_morning)
+            model.add(morning_count   != 1).only_enforce_if(is_single_morning.negated())
+            model.add(afternoon_count == 1).only_enforce_if(is_single_afternoon)
+            model.add(afternoon_count != 1).only_enforce_if(is_single_afternoon.negated())
 
-                d1, d2 = data.days[i], data.days[j]
+            fragmented = model.new_bool_var(f"fragmented_{block}_{day}")
+            model.add_bool_and([is_single_morning, is_single_afternoon]).only_enforce_if(fragmented)
+            model.add_bool_or([is_single_morning.negated(), is_single_afternoon.negated()]).only_enforce_if(fragmented.negated())
 
-                load_imbalance[(b, d1, d2)] = model.NewIntVar(
-                    0, 100, f"load_imb_{b}_{d1}_{d2}"
-                )
+            penalties.append(W_GAP * fragmented)
 
-                model.Add(load_imbalance[(b, d1, d2)] >= daily_load[(b, d1)] - daily_load[(b, d2)])
-                model.Add(load_imbalance[(b, d1, d2)] >= daily_load[(b, d2)] - daily_load[(b, d1)])
-
-    # =========================
-    # SOFT CONSTRAINT 6:
-    # Balanced teaching load (instructors)
-    # =========================
-
-    teaching_imbalance = {}
-
-    for i in data.all_instructors:
-
-        teaching_imbalance[i] = model.NewIntVar(0, 100, f"teach_{i}")
-
-        model.Add(
-            teaching_imbalance[i] ==
-            sum(
-                x[(c, t, r, i, b)] * data.course_units[c]
-                for c in data.all_courses
-                for b in data.all_blocks
-                for t in data.time_slots
-                for r in data.course_valid_rooms[c]
-                if (c, t, r, i, b) in x
-            )
-        )
-
-    # =========================
-    # SOFT CONSTRAINT 7:
-    # Recommended time slots (GE / PE / non-prof)
-    # =========================
-
-    preference_penalty = {}
-
-    for b in data.all_blocks:
-        for c in data.courses[b]:
-
-            preferred = data.proposed_schedule.get((c, b), [])
-
-            for t in data.time_combinations:
-                for r in data.course_valid_rooms[c]:
-                    for i in data.course_instructors[c]:
-
-                        key = (c, t, r, i, b)
-
-                        if key in x:
-                            preference_penalty[key] = model.NewBoolVar(f"pref_{c}_{b}_{t}")
-
-                            if (t[0], t[1]) in preferred:
-                                model.Add(preference_penalty[key] == 0)
-                            else:
-                                model.Add(preference_penalty[key] == x[key])
-
-    # =========================
-    # FINAL OBJECTIVE
-    # =========================
-
-    model.Minimize(
-        W_DIST * sum(imbalance[(b, d)] for b in data.all_blocks for d in data.days)
-        +
-        W_CLUSTER * sum(clustering_penalty[(b, d)] for b in data.all_blocks for d in data.days)
-        +
-        W_GAPS * sum(gap_penalty[(b, d)] for b in data.all_blocks for d in data.days)
-        +
-        W_ROOM * sum(room_waste[key] for key in room_waste)
-        +
-        W_LOAD * sum(load_imbalance[(b, d1, d2)] for (b, d1, d2) in load_imbalance)
-        +
-        W_TEACH * sum(teaching_imbalance[i] for i in data.all_instructors)
-        +
-        W_PREF * sum(preference_penalty[key] for key in preference_penalty)
-    )
+    # ── Return total penalty ───────────────────────────────────────────────────
+    if not penalties:
+        return cp_model.LinearExpr.sum([])
+    return cp_model.LinearExpr.sum(penalties)

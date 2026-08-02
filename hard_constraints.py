@@ -1,162 +1,92 @@
-def add_hard_constraints(model, x, data):
+# Hard Constraints
+# HC1  Each block-course assigned exactly once (slot + room + instructor)
+# HC2  No block conflict        – a block has at most one class per time slot
+# HC3  No room conflict         – a room holds at most one class per time slot
+# HC4  No instructor conflict   – an instructor teaches at most one class per time slot
+# HC5  Room type compatibility  – course assigned only to a valid room type
+# HC6  Room capacity            – room capacity >= block size
+# HC7  Instructor qualification – instructor must be qualified for the course
 
-    # =========================
-    # HARD CONSTRAINT 1:
-    # Unique course assignment
-    # Each course per block must be scheduled exactly once
-    # =========================
-    for b in data.all_blocks:
-        for c in data.courses[b]:
-            model.Add(
-                sum(
-                    x[(c, t, r, i, b)]
-                    for t in data.time_combinations
-                    for r in data.course_valid_rooms[c]
-                    for i in data.course_instructors[c]
-                    if (c, t, r, i, b) in x
-                ) == 1
+from ortools.sat.python import cp_model
+
+
+def add_hard_constraints(model: cp_model.CpModel, assignments: dict, data: dict):
+
+    block_courses    = data["block_courses"]
+    day_slot_pairs   = data["day_slot_pairs"]
+    all_rooms        = data["all_rooms"]
+    room_capacity    = data["room_capacity"]
+    block_size       = data["block_size"]
+    course_valid_rooms  = data["course_valid_rooms"]
+    course_instructors  = data["course_instructors"]
+    all_instructors  = data["all_instructors"]
+
+    # ------------------------------------------------------------------
+    # HC1 – Each (block, course) is scheduled exactly once
+    # ------------------------------------------------------------------
+    for block, courses in block_courses.items():
+        for course in courses:
+            valid_rooms = course_valid_rooms.get(course, [])
+            qualified   = course_instructors.get(course, [])
+
+            model.add_exactly_one(
+                assignments[(block, course, day, tslot, room, instr)]
+                for day, tslot in day_slot_pairs
+                for room in valid_rooms
+                for instr in qualified
+                if (block, course, day, tslot, room, instr) in assignments
             )
 
-    # =========================
-    # HARD CONSTRAINT 2:
-    # No block conflict
-    # A block cannot have more than one class at the same time
-    # =========================
-    for t in data.time_combinations:
-        for b in data.all_blocks:
-            model.Add(
-                sum(
-                    x[(c, t, r, i, b)]
-                    for c in data.courses[b]
-                    for r in data.course_valid_rooms[c]
-                    for i in data.course_instructors[c]
-                    if (c, t, r, i, b) in x
-                ) <= 1
-            )
+    # ------------------------------------------------------------------
+    # HC2 – No block conflict: at most 1 class per (block, day, tslot)
+    # ------------------------------------------------------------------
+    for block, courses in block_courses.items():
+        for day, tslot in day_slot_pairs:
+            vars_in_slot = [
+                assignments[(block, course, day, tslot, room, instr)]
+                for course in courses
+                for room in course_valid_rooms.get(course, [])
+                for instr in course_instructors.get(course, [])
+                if (block, course, day, tslot, room, instr) in assignments
+            ]
+            if vars_in_slot:
+                model.add_at_most_one(vars_in_slot)
 
-    # =========================
-    # HARD CONSTRAINT 3:
-    # No room conflict
-    # A room cannot be used by more than one class at the same time
-    # =========================
-    for t in data.time_combinations:
-        for r in data.rooms:
-            model.Add(
-                sum(
-                    x[(c, t, r, i, b)]
-                    for c in data.all_courses
-                    for b in data.all_blocks
-                    for i in data.course_instructors[c]
-                    if (c, t, r, i, b) in x
-                ) <= 1
-            )
+    # ------------------------------------------------------------------
+    # HC3 – No room conflict: at most 1 class per (room, day, tslot)
+    # ------------------------------------------------------------------
+    for room in all_rooms:
+        for day, tslot in day_slot_pairs:
+            vars_in_slot = [
+                v for key, v in assignments.items()
+                if key[3] == tslot and key[2] == day and key[4] == room
+            ]
+            if vars_in_slot:
+                model.add_at_most_one(vars_in_slot)
 
-    # =========================
-    # HARD CONSTRAINT 4:
-    # No instructor conflict
-    # An instructor cannot teach more than one class at the same time
-    # =========================
-    for t in data.time_combinations:
-        for i in data.all_instructors:
-            model.Add(
-                sum(
-                    x[(c, t, r, i, b)]
-                    for c in data.all_courses
-                    for b in data.all_blocks
-                    for r in data.course_valid_rooms[c]
-                    if (c, t, r, i, b) in x
-                ) <= 1
-            )
+    # ------------------------------------------------------------------
+    # HC4 – No instructor conflict: at most 1 class per (instr, day, tslot)
+    # ------------------------------------------------------------------
+    for instr in all_instructors:
+        for day, tslot in day_slot_pairs:
+            vars_in_slot = [
+                v for key, v in assignments.items()
+                if key[5] == instr and key[2] == day and key[3] == tslot
+            ]
+            if vars_in_slot:
+                model.add_at_most_one(vars_in_slot)
 
-    # =========================
-    # HARD CONSTRAINT 5:
-    # Program/Curriculum alignment 
-    # Courses must follow correct program and curriculum assignment
-    # (Already enforced in dataset)
-    # =========================
+    # ------------------------------------------------------------------
+    # HC5 – Room type compatibility
+    # (already enforced structurally)
+    # ------------------------------------------------------------------
 
-    # =========================
-    # HARD CONSTRAINT 6:
-    # Room type compatibility
-    # Courses must use valid room types
-    # (Already enforced in dataset)
-    # =========================
+    # ------------------------------------------------------------------
+    # HC6 – Room capacity >= block size
+    # (also enforced structurally)
+    # ------------------------------------------------------------------
 
-    # =========================
-    # HARD CONSTRAINT 7:
-    # Room capacity constraint
-    # Block size must fit room capacity
-    # (Already enforced in dataset)
-    # =========================
-
-    # =========================
-    # HARD CONSTRAINT 8:
-    # Faculty expertise compatibility
-    # Instructors can only teach allowed courses
-    # =========================
-    for c in data.all_courses:
-        for b in data.all_blocks:
-            for t in data.time_combinations:
-                for r in data.course_valid_rooms[c]:
-                    for i in data.course_instructors[c]:
-                        # implicit: only instructors listed in course_instructors allowed
-                        if i not in data.course_instructors[c]:
-                            model.Add(
-                                x[(c, t, r, i, b)] == 0
-                            )
-
-    # =========================
-    # HARD CONSTRAINT 9:
-    # Maximum teaching load (FT/PT)
-    # Full-time: 18 units, Part-time: 12 units
-    # =========================
-    for i in data.all_instructors:
-        model.Add(
-            sum(
-                x[(c, t, r, i, b)] * data.course_units[c]
-                for (c, t, r, i2, b) in x
-                if i2 == i
-            )
-            <= data.max_teaching_units[i]
-        )
-
-    # =========================
-    # HARD CONSTRAINT 10:
-    # Maximum consecutive teaching hours
-    # =========================
-    for i in data.all_instructors:
-        for b in data.all_blocks:
-            for d in data.days:
-
-                # iterate through sliding windows of 3 consecutive time slots
-                for t in range(len(data.time_slots) - 2):
-
-                    model.Add(
-                        sum(
-                            x[(c, (d, data.time_slots[t + k]), r, i, b)]
-                            for k in range(3)
-                            for c in data.all_courses
-                            for r in data.course_valid_rooms[c]
-                            if (c, (d, data.time_slots[t + k]), r, i, b) in x
-                        )
-                        <= 2
-                    )    
-
-    # =========================
-    # HARD CONSTRAINT 11:
-    # Weekly schedule mirroring
-    # (Already enforced in dataset)
-    # =========================
-
-    # =========================
-    # HARD CONSTRAINT 12:
-    # Break time restriction
-    # No classes 11:30 AM–1:30 PM
-    # (Already enforced in dataset)
-    # =========================
-    
-    # =========================
-    # HARD CONSTRAINT 13:
-    # No classes on Wednesdays and Saturdays
-    # (Already enforced in dataset)
-    # =========================
+    # ------------------------------------------------------------------
+    # HC7 – Instructor qualification
+    # (already enforced structurally)
+    # ------------------------------------------------------------------#
