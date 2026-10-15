@@ -15,8 +15,8 @@ from collections import deque
 # =============================================================================
 # CONFIGURATION
 # =============================================================================
-TABU_TENURE      = 20     # longer tenure prevents cycling
-MAX_NO_IMPROVE   = 200    # patience before restart
+TABU_TENURE      = 30     # longer tenure prevents cycling
+MAX_NO_IMPROVE   = 100    # patience before restart
 MAX_RESTARTS     = 5      # number of random restarts allowed
 PERTURB_COUNT    = 8      # assignments to randomly shuffle on restart
 MAX_ITERATIONS   = 10000  # hard cap total across all restarts
