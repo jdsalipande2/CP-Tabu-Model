@@ -10,18 +10,14 @@ approach for university course timetabling.
 - **Git**
 - **VS Code** with the Python extension installed
 
-## 2. Get access
-
-This is a private repository. You need to be added as a collaborator first.
-
-## 3. Clone the repository
+## 2. Clone the repository
 
 ```bash
 git clone https://github.com/jdsalipande2/CP-Tabu-Model.git
 cd CP-Tabu-Model
 ```
 
-## 4. Set up a virtual environment
+## 3. Set up a virtual environment
 
 Creating an isolated environment avoids version conflicts with other Python projects
 on your machine.
@@ -49,7 +45,7 @@ inside `./venv`.
 > use `python -m pip install ...` instead of `pip install ...` — this bypasses the
 > broken shortcut.
 
-## 5. Install dependencies
+## 4. Install dependencies
 
 ```bash
 python -m pip install -r requirements.txt
@@ -72,10 +68,9 @@ typing_extensions==4.15.0
 tzdata==2026.2
 ```
 
-## 6. Branches
+## 5. Branches
 
 - `main` — USE THIS BUT DO NOT MODIFY ANY FILES (Updated version)
-- `trial` — DO NOT USE THIS (Old version)
 
 Make sure you're on `main`:
 ```bash
@@ -83,7 +78,7 @@ git checkout main
 git pull origin main
 ```
 
-## 7. Troubleshooting
+## 6. Troubleshooting
 
 - **`ModuleNotFoundError`**: make sure your venv is activated and you ran
   `python -m pip install -r requirements.txt` inside it.
@@ -95,7 +90,7 @@ git pull origin main
 - **Wrong Python interpreter in VS Code**: re-run `Python: Select Interpreter` and
   pick the `venv` one.
 
-## 8. Running an evaluation trial
+## 7. Running an evaluation trial
  
 Run these in order. Each step depends on the file(s) produced by the previous one,
 so don't skip ahead or run them out of order.
@@ -118,13 +113,11 @@ This generates:
 ```bash
 python evaluation.py
 ```
-This is the **last** file to run. It prints the results needed for Chapter 4.
-Copy the printed output and paste it into a Word file to save it.
- 
+This is the **last** file to run. It prints the results needed for Chapter 4. 
 You've now completed **one full run**.
  
 ### Step 4 — Clean up before the next run
-**Important:** Once you've copied and safely saved the Step 3 results, run the
+**Important:** Once you've safely saved the Step 3 results, run the
 cleanup script before starting another run:
  
 ```bash
